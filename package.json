@@ -11,7 +11,12 @@
     "setup": "npm run migrate && npm run seed",
     "test": "echo \"Error: no test specified\" && exit 1"
   },
-  "keywords": ["real-estate", "express", "postgresql", "rest-api"],
+  "keywords": [
+    "real-estate",
+    "express",
+    "postgresql",
+    "rest-api"
+  ],
   "author": "",
   "license": "ISC",
   "dependencies": {
@@ -21,6 +26,7 @@
     "express": "^5.2.1",
     "express-rate-limit": "^8.5.2",
     "express-validator": "^7.3.2",
+    "firebase-admin": "^14.1.0",
     "helmet": "^8.2.0",
     "jsonwebtoken": "^9.0.3",
     "morgan": "^1.11.0",
