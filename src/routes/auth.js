@@ -1,16 +1,26 @@
+/**
+ * Auth routes — Firebase Auth integration.
+ *
+ * Authentication (password hashing, token issuance) is now handled
+ * entirely by Firebase on the client side. These routes handle:
+ *
+ *   POST /api/auth/sync   — called once after Firebase sign-up to
+ *                           create the user record in PostgreSQL and
+ *                           link it to the Firebase UID.
+ *
+ *   GET  /api/auth/me     — returns the authenticated user's profile
+ *                           from PostgreSQL (role, name, etc.).
+ */
 const express = require('express');
-const bcrypt = require('bcryptjs');
 const { body, validationResult } = require('express-validator');
 const pool = require('../db/pool');
-const { signToken } = require('../utils/jwt');
+const { verifyFirebaseToken } = require('../utils/firebase');
 const { ok, fail } = require('../utils/respond');
 const { requireAuth } = require('../middleware/auth');
 
 const router = express.Router();
 
 const ALLOWED_ROLES = ['buyer', 'tenant', 'agent', 'builder'];
-// Note: 'admin' is intentionally excluded from self-registration.
-// Admin accounts must be created directly in the database.
 
 function sanitizeUser(row) {
   return {
@@ -20,109 +30,99 @@ function sanitizeUser(row) {
     email: row.email,
     phone: row.phone,
     role: row.role,
+    firebaseUid: row.firebase_uid,
     createdAt: row.created_at,
   };
 }
 
 // ---------------------------------------------------------------
-// POST /api/auth/register
+// POST /api/auth/sync
+//
+// Called by the frontend immediately after a successful Firebase
+// sign-up (createUserWithEmailAndPassword). Verifies the Firebase
+// ID token, then creates a matching record in PostgreSQL.
+//
+// If the user already exists (e.g. sign-in on a different device),
+// it just returns the existing record.
 // ---------------------------------------------------------------
 router.post(
-  '/register',
+  '/sync',
   [
     body('firstName').trim().notEmpty().withMessage('First name is required'),
     body('lastName').trim().notEmpty().withMessage('Last name is required'),
-    body('email').trim().isEmail().withMessage('A valid email is required').normalizeEmail(),
-    body('password').isLength({ min: 8 }).withMessage('Password must be at least 8 characters'),
     body('phone').optional().trim(),
-    body('role').optional().isIn(ALLOWED_ROLES).withMessage(`Role must be one of: ${ALLOWED_ROLES.join(', ')}`),
+    body('role')
+      .optional()
+      .isIn(ALLOWED_ROLES)
+      .withMessage(`Role must be one of: ${ALLOWED_ROLES.join(', ')}`),
   ],
   async (req, res) => {
+    // Extract and verify the Firebase ID token from the Authorization header
+    const header = req.headers.authorization || '';
+    const [scheme, idToken] = header.split(' ');
+
+    if (scheme !== 'Bearer' || !idToken) {
+      return fail(res, 'Firebase ID token required as Bearer token.', 401);
+    }
+
+    let decoded;
+    try {
+      decoded = await verifyFirebaseToken(idToken);
+    } catch (err) {
+      return fail(res, 'Invalid Firebase token: ' + err.message, 401);
+    }
+
     const errors = validationResult(req);
     if (!errors.isEmpty()) {
       return fail(res, 'Validation failed', 422, errors.array());
     }
 
-    const { firstName, lastName, email, password, phone } = req.body;
+    const { firstName, lastName, phone } = req.body;
     const role = req.body.role || 'buyer';
+    const { uid, email } = decoded;
 
     try {
-      const existing = await pool.query('SELECT id FROM users WHERE email = $1', [email]);
+      // Check if this Firebase UID is already in our DB (returning user)
+      const existing = await pool.query(
+        'SELECT * FROM users WHERE firebase_uid = $1',
+        [uid]
+      );
+
       if (existing.rows.length > 0) {
-        return fail(res, 'An account with this email already exists.', 409);
+        return ok(res, { user: sanitizeUser(existing.rows[0]) });
       }
 
-      const passwordHash = await bcrypt.hash(password, 10);
-
+      // New user — create the PostgreSQL record
       const result = await pool.query(
-        `INSERT INTO users (first_name, last_name, email, phone, password_hash, role)
-         VALUES ($1,$2,$3,$4,$5,$6)
-         RETURNING id, first_name, last_name, email, phone, role, created_at`,
-        [firstName, lastName, email, phone || null, passwordHash, role]
+        `INSERT INTO users
+           (first_name, last_name, email, phone, role, firebase_uid, password_hash)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         RETURNING *`,
+        [
+          firstName,
+          lastName,
+          email,
+          phone || null,
+          role,
+          uid,
+          'firebase', // placeholder — password is managed by Firebase
+        ]
       );
 
       const user = result.rows[0];
 
-      // If registering as an agent, create an empty agent profile too
+      // Create agent profile placeholder if registering as agent
       if (role === 'agent') {
         await pool.query(
-          `INSERT INTO agent_profiles (user_id) VALUES ($1)`,
+          'INSERT INTO agent_profiles (user_id) VALUES ($1) ON CONFLICT DO NOTHING',
           [user.id]
         );
       }
 
-      const token = signToken({ id: user.id, email: user.email, role: user.role });
-
-      return ok(res, { user: sanitizeUser(user), token }, 201);
+      return ok(res, { user: sanitizeUser(user) }, 201);
     } catch (err) {
-      console.error('Register error:', err);
-      return fail(res, 'Something went wrong while creating your account.', 500);
-    }
-  }
-);
-
-// ---------------------------------------------------------------
-// POST /api/auth/login
-// ---------------------------------------------------------------
-router.post(
-  '/login',
-  [
-    body('email').trim().isEmail().withMessage('A valid email is required').normalizeEmail(),
-    body('password').notEmpty().withMessage('Password is required'),
-  ],
-  async (req, res) => {
-    const errors = validationResult(req);
-    if (!errors.isEmpty()) {
-      return fail(res, 'Validation failed', 422, errors.array());
-    }
-
-    const { email, password } = req.body;
-
-    try {
-      const result = await pool.query('SELECT * FROM users WHERE email = $1', [email]);
-      const user = result.rows[0];
-
-      // Use a generic error message for both "no such user" and "wrong password"
-      // to avoid leaking which emails are registered.
-      if (!user) {
-        return fail(res, 'Invalid email or password.', 401);
-      }
-
-      if (!user.is_active) {
-        return fail(res, 'This account has been deactivated.', 403);
-      }
-
-      const passwordMatches = await bcrypt.compare(password, user.password_hash);
-      if (!passwordMatches) {
-        return fail(res, 'Invalid email or password.', 401);
-      }
-
-      const token = signToken({ id: user.id, email: user.email, role: user.role });
-
-      return ok(res, { user: sanitizeUser(user), token });
-    } catch (err) {
-      console.error('Login error:', err);
-      return fail(res, 'Something went wrong while signing in.', 500);
+      console.error('Sync error:', err);
+      return fail(res, 'Something went wrong while syncing your account.', 500);
     }
   }
 );
@@ -133,14 +133,13 @@ router.post(
 router.get('/me', requireAuth, async (req, res) => {
   try {
     const result = await pool.query('SELECT * FROM users WHERE id = $1', [req.user.id]);
-    const user = result.rows[0];
-    if (!user) {
+    if (result.rows.length === 0) {
       return fail(res, 'User not found.', 404);
     }
-    return ok(res, { user: sanitizeUser(user) });
+    return ok(res, { user: sanitizeUser(result.rows[0]) });
   } catch (err) {
     console.error('Me error:', err);
-    return fail(res, 'Something went wrong while fetching your profile.', 500);
+    return fail(res, 'Something went wrong.', 500);
   }
 });
 
